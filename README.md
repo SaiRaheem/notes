@@ -1,29 +1,52 @@
 # ResourceVault
 
-ResourceVault is a personal resource library for saving websites, scripts, notes, guides, videos, books, and other useful resources.
+A personal resource library with per-account data stored in Supabase. Sign in from another device to access the same resources.
 
-## Start locally
+## Local setup
 
-Requirements: Node.js 20.9 or later.
+Requirements: Node.js 20.9 or later and a Supabase project.
 
-```bash
-npm install
-npm run dev
-```
+1. Install packages:
 
-Open [http://localhost:3000](http://localhost:3000). No account, database, API keys, or environment setup is required.
+   ```bash
+   npm install
+   ```
 
-## Saving and managing resources
+2. Set up environment variables in `.env.local`:
 
-Add a resource, choose its type, and give it a name. URL and other fields are optional. Resources, categories, favourites, progress, collections, and theme preference are saved in this browser using local storage. Search, filters, library navigation, editing, archiving, deleting, attachments, and JSON backup/import are available in the interface.
+   ```env
+   NEXT_PUBLIC_SUPABASE_URL=https://your-project-ref.supabase.co
+   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_your-key
+   ```
 
-Data is local to this browser profile and device. It does not sync to other browsers or devices and can be lost if browser site data is cleared. Export a JSON backup regularly. Attachments are stored in the browser with a 1 MB per-file limit.
+   The project URL is the base `https://<project-ref>.supabase.co` URL. Do not include `/rest/v1/`. The publishable key is intended for browser use. Never put a Supabase service-role/secret key in a `NEXT_PUBLIC_` variable or commit it.
+
+3. Apply [`supabase/migrations/202612300001_resource_vault_auth.sql`](./supabase/migrations/202612300001_resource_vault_auth.sql) in the Supabase SQL Editor.
+
+4. In Supabase Authentication settings, enable email/password sign-in and set the Site URL and allowed redirect URLs for local development (`http://localhost:3000`) and the deployed app.
+
+5. Start the app:
+
+   ```bash
+   npm run dev
+   ```
+
+   Visit [http://localhost:3000](http://localhost:3000), create an account, and confirm the email if email confirmation is enabled for the project.
+
+## Database and privacy
+
+The migration creates user profiles, account settings, collections, and resources with Row Level Security enabled. The policies scope reads and writes to `auth.uid()`, so signed-in users cannot access another user's records. The signup trigger creates each user's initial profile and settings row.
+
+Resource data, tags, category names, collections, and theme preferences are stored in Supabase. Attachments are stored in the resource row as JSON data and are limited to 1 MB per file. JSON export/import is available as an additional backup.
+
+The browser only keeps the Supabase Auth session. No service-role key or database password is needed by the app.
 
 ## Build and deploy
 
 ```bash
+npm run lint
 npm run build
 npm start
 ```
 
-The app can be deployed as a static Next.js/Vercel project. Since data is browser-local, deploying does not transfer or back up a user's library.
+Deploy to Vercel and add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` in the project environment variables. Add the deployed HTTPS origin to Supabase Auth's allowed redirect URLs.

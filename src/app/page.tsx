@@ -6,9 +6,10 @@ import {
   Heart, LayoutDashboard, List, Menu, Moon, MoreHorizontal, Plus, Search, Settings,
   Tag, Trash2, Upload, Video, X, Zap,
 } from "lucide-react";
-import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import type { Session } from "@supabase/supabase-js";
+import { supabase } from "@/lib/supabase";
 
-const STORAGE_KEY = "resource-vault-library-v2";
 const TYPES = ["Website", "Script", "Step-by-Step Guide", "Note", "Article", "Video", "Course", "Book", "Document", "Tool", "GitHub Repository", "Code Snippet", "Command", "Project", "Image", "Other"];
 const DEFAULT_CATEGORIES: string[] = [];
 
@@ -34,9 +35,9 @@ type Resource = {
   lastOpenedAt: string;
 };
 type Collection = { id: string; name: string; description: string; createdAt: string };
-type Library = { resources: Resource[]; collections: Collection[]; categories: string[]; customTypes: string[] };
+type Library = { resources: Resource[]; collections: Collection[]; categories: string[]; customTypes: string[]; theme: "dark" | "light" };
 
-const emptyLibrary: Library = { resources: [], collections: [], categories: DEFAULT_CATEGORIES, customTypes: [] };
+const emptyLibrary: Library = { resources: [], collections: [], categories: DEFAULT_CATEGORIES, customTypes: [], theme: "dark" };
 const navMain = [["Dashboard", LayoutDashboard], ["All Resources", Folder], ["Recently Added", Clock3], ["Recently Opened", ArrowUpRight], ["Favourites", Heart], ["Collections", FolderHeart]] as const;
 const navLibraries = [["Websites", Globe2], ["Scripts", Code2], ["Step-by-Step Guides", BookOpen], ["Notes", Hash], ["Articles", FileText], ["Videos", Video], ["Courses", BookOpen], ["Books", BookOpen], ["Documents", FileText], ["Tools", Zap], ["GitHub Repositories", Code2], ["Code Snippets", Code2], ["Commands", Code2], ["Projects", FolderKanban], ["Images", FileText], ["Other", MoreHorizontal]] as const;
 
@@ -114,6 +115,69 @@ function fromStorage(value: string | null): Library {
     collections,
     categories: rawCategories.filter((category): category is string => typeof category === "string"),
     customTypes: rawCustomTypes.filter((type): type is string => typeof type === "string"),
+    theme: input.theme === "light" ? "light" : "dark",
+  };
+}
+function resourceFromRow(row: Record<string, unknown>): Resource {
+  const optionalString = (key: string) => typeof row[key] === "string" ? row[key] as string : "";
+  const rawAttachment = row.attachment;
+  const attachment = isRecord(rawAttachment) && typeof rawAttachment.name === "string" && typeof rawAttachment.dataUrl === "string" && typeof rawAttachment.size === "number"
+    ? { name: rawAttachment.name, dataUrl: rawAttachment.dataUrl, size: rawAttachment.size }
+    : undefined;
+  return {
+    id: String(row.id), title: String(row.name ?? ""), type: String(row.type ?? "Other"),
+    url: optionalString("url"), description: optionalString("description"), category: optionalString("category"),
+    tags: Array.isArray(row.tags) ? row.tags.filter((tag): tag is string => typeof tag === "string") : [],
+    collectionId: optionalString("collection_id"), status: optionalString("status") || "Saved",
+    notes: optionalString("notes"), content: optionalString("content"),
+    progress: typeof row.progress === "number" ? Math.max(0, Math.min(100, row.progress)) : 0,
+    favorite: row.favorite === true, archived: row.archived === true, attachment,
+    createdAt: optionalString("created_at") || new Date().toISOString(),
+    updatedAt: optionalString("updated_at") || new Date().toISOString(),
+    lastOpenedAt: optionalString("last_opened_at"),
+  };
+}
+function collectionFromRow(row: Record<string, unknown>): Collection {
+  return {
+    id: String(row.id), name: String(row.name ?? ""),
+    description: typeof row.description === "string" ? row.description : "",
+    createdAt: typeof row.created_at === "string" ? row.created_at : new Date().toISOString(),
+  };
+}
+function resourceToRow(resource: Resource, userId: string) {
+  return {
+    id: resource.id, user_id: userId, name: resource.title, type: resource.type,
+    url: resource.url, description: resource.description, category: resource.category,
+    tags: resource.tags, collection_id: resource.collectionId || null, status: resource.status,
+    notes: resource.notes, content: resource.content, progress: resource.progress,
+    favorite: resource.favorite, archived: resource.archived, attachment: resource.attachment ?? null,
+    created_at: resource.createdAt, updated_at: resource.updatedAt,
+    last_opened_at: resource.lastOpenedAt || null,
+  };
+}
+async function loadAccountLibrary(userId: string): Promise<Library> {
+  if (!supabase) throw new Error("Supabase is not configured.");
+  const [resourcesResult, collectionsResult, settingsResult] = await Promise.all([
+    supabase.from("resources").select("*").order("created_at", { ascending: false }),
+    supabase.from("collections").select("*").order("created_at", { ascending: false }),
+    supabase.from("user_settings").select("*").eq("user_id", userId).maybeSingle(),
+  ]);
+  if (resourcesResult.error) throw resourcesResult.error;
+  if (collectionsResult.error) throw collectionsResult.error;
+  if (settingsResult.error) throw settingsResult.error;
+
+  let settings = settingsResult.data;
+  if (!settings) {
+    const inserted = await supabase.from("user_settings").upsert({ user_id: userId }, { onConflict: "user_id" }).select("*").single();
+    if (inserted.error) throw inserted.error;
+    settings = inserted.data;
+  }
+  return {
+    resources: (resourcesResult.data ?? []).map((row) => resourceFromRow(row as unknown as Record<string, unknown>)),
+    collections: (collectionsResult.data ?? []).map((row) => collectionFromRow(row as unknown as Record<string, unknown>)),
+    categories: Array.isArray(settings.categories) ? settings.categories.filter((value: unknown): value is string => typeof value === "string") : [],
+    customTypes: Array.isArray(settings.custom_types) ? settings.custom_types.filter((value: unknown): value is string => typeof value === "string") : [],
+    theme: settings.theme === "light" ? "light" : "dark",
   };
 }
 function toTypeName(label: string) {
@@ -128,6 +192,15 @@ export default function Home() {
   const [library, setLibrary] = useState<Library>(emptyLibrary);
   const [ready, setReady] = useState(false);
   const [storageError, setStorageError] = useState("");
+  const [session, setSession] = useState<Session | null>(null);
+  const [authLoading, setAuthLoading] = useState(Boolean(supabase));
+  const [authMode, setAuthMode] = useState<"sign-in" | "sign-up" | "reset" | "update-password">("sign-in");
+  const [authEmail, setAuthEmail] = useState("");
+  const [authPassword, setAuthPassword] = useState("");
+  const [authName, setAuthName] = useState("");
+  const [authMessage, setAuthMessage] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authSubmitting, setAuthSubmitting] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [view, setView] = useState<"grid" | "list">("grid");
@@ -149,35 +222,226 @@ export default function Home() {
   const [attachment, setAttachment] = useState<Attachment | undefined>();
   const [showFilters, setShowFilters] = useState(false);
 
+  const libraryRef = useRef(emptyLibrary);
+  const persistedLibraryRef = useRef(emptyLibrary);
+  const writeQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const writeSequenceRef = useRef(0);
+
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      try {
-        setLibrary(fromStorage(localStorage.getItem(STORAGE_KEY)));
-        const savedTheme = localStorage.getItem(`${STORAGE_KEY}-theme`);
-        if (savedTheme === "light" || savedTheme === "dark") setTheme(savedTheme);
-      } catch {
-        setStorageError("Could not read saved browser data. Export or clear this browser's site data to continue.");
-      } finally {
-        setReady(true);
+    const client = supabase;
+    if (!client) return;
+
+    let active = true;
+    client.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) setAuthError(error.message);
+      setSession(data.session);
+      setAuthLoading(false);
+    });
+
+    const { data: { subscription } } = client.auth.onAuthStateChange((event, nextSession) => {
+      if (event === "PASSWORD_RECOVERY") setAuthMode("update-password");
+      setSession(nextSession);
+      setAuthLoading(false);
+      if (event === "SIGNED_IN" || event === "SIGNED_OUT" || event === "USER_UPDATED") {
+        setReady(false);
+        setStorageError("");
+        setLibrary(emptyLibrary);
+        libraryRef.current = emptyLibrary;
+        persistedLibraryRef.current = emptyLibrary;
       }
-    }, 0);
-    return () => window.clearTimeout(timer);
+    });
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    if (ready) localStorage.setItem(`${STORAGE_KEY}-theme`, theme);
-  }, [theme, ready]);
+  }, [theme]);
+
+  useEffect(() => {
+    if (authLoading) return;
+    if (!session?.user.id || !supabase) return;
+
+    let active = true;
+    const load = async () => {
+      const loaded = await loadAccountLibrary(session.user.id);
+      if (!active) return;
+      libraryRef.current = loaded;
+      persistedLibraryRef.current = loaded;
+      setLibrary(loaded);
+      setTheme(loaded.theme);
+      setReady(true);
+    };
+    load().catch((error: unknown) => {
+      if (!active) return;
+      setStorageError(error instanceof Error ? error.message : "Could not load your account data from Supabase.");
+      setReady(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [authLoading, session?.user.id]);
+
+  useEffect(() => {
+    const client = supabase;
+    if (!session?.user.id || !client) return;
+    let active = true;
+    let refreshTimer: number | undefined;
+    const refresh = () => {
+      window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        void writeQueueRef.current.then(async () => {
+          const loaded = await loadAccountLibrary(session.user.id);
+          if (!active) return;
+          libraryRef.current = loaded;
+          persistedLibraryRef.current = loaded;
+          setLibrary(loaded);
+          setTheme(loaded.theme);
+          setStorageError("");
+        }).catch((error: unknown) => {
+          if (active) setStorageError(error instanceof Error ? `Could not sync account updates: ${error.message}` : "Could not sync account updates.");
+        });
+      }, 200);
+    };
+    const channel = client.channel(`resource-vault:${session.user.id}`)
+      .on("postgres_changes", { event: "*", schema: "public", table: "resources", filter: `user_id=eq.${session.user.id}` }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "collections", filter: `user_id=eq.${session.user.id}` }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "user_settings", filter: `user_id=eq.${session.user.id}` }, refresh)
+      .subscribe((status, error) => {
+        if (active && status === "CHANNEL_ERROR") {
+          setStorageError(error?.message ?? "Live sync is unavailable; reload to fetch newer changes.");
+        }
+      });
+    const handleFocus = () => refresh();
+    window.addEventListener("focus", handleFocus);
+    return () => {
+      active = false;
+      window.clearTimeout(refreshTimer);
+      window.removeEventListener("focus", handleFocus);
+      void client.removeChannel(channel);
+    };
+  }, [session?.user.id]);
+
+  const persistLibraryDiff = async (before: Library, after: Library, userId: string) => {
+    if (!supabase) throw new Error("Supabase is not configured.");
+    const removedResourceIds = before.resources.filter((old) => !after.resources.some((item) => item.id === old.id)).map((item) => item.id);
+    const changedResources = after.resources.filter((item) => {
+      const old = before.resources.find((candidate) => candidate.id === item.id);
+      return !old || JSON.stringify(old) !== JSON.stringify(item);
+    });
+    if (removedResourceIds.length) {
+      const { error } = await supabase.from("resources").delete().eq("user_id", userId).in("id", removedResourceIds);
+      if (error) throw error;
+    }
+    if (changedResources.length) {
+      const { error } = await supabase.from("resources").upsert(changedResources.map((item) => resourceToRow(item, userId)), { onConflict: "id" });
+      if (error) throw error;
+    }
+
+    const removedCollectionIds = before.collections.filter((old) => !after.collections.some((item) => item.id === old.id)).map((item) => item.id);
+    const changedCollections = after.collections.filter((item) => {
+      const old = before.collections.find((candidate) => candidate.id === item.id);
+      return !old || JSON.stringify(old) !== JSON.stringify(item);
+    });
+    if (removedCollectionIds.length) {
+      const { error } = await supabase.from("collections").delete().eq("user_id", userId).in("id", removedCollectionIds);
+      if (error) throw error;
+    }
+    if (changedCollections.length) {
+      const { error } = await supabase.from("collections").upsert(changedCollections.map((item) => ({
+        id: item.id, user_id: userId, name: item.name, description: item.description,
+        created_at: item.createdAt, updated_at: new Date().toISOString(),
+      })), { onConflict: "id" });
+      if (error) throw error;
+    }
+
+    if (before.theme !== after.theme || JSON.stringify(before.categories) !== JSON.stringify(after.categories) || JSON.stringify(before.customTypes) !== JSON.stringify(after.customTypes)) {
+      const { error } = await supabase.from("user_settings").upsert({
+        user_id: userId, theme: after.theme, categories: after.categories, custom_types: after.customTypes, updated_at: new Date().toISOString(),
+      }, { onConflict: "user_id" });
+      if (error) throw error;
+    }
+  };
 
   const changeLibrary = (update: (current: Library) => Library) => {
-    const next = update(library);
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      setStorageError("");
-    } catch {
-      setStorageError("Browser storage is full; this change may not be saved. Download a backup or remove large attachments.");
+    if (!session?.user.id) {
+      setStorageError("Sign in to save changes to your account.");
+      return;
     }
+    const next = update(libraryRef.current);
+    const sequence = ++writeSequenceRef.current;
+    libraryRef.current = next;
     setLibrary(next);
+    const write = writeQueueRef.current.then(async () => {
+      await persistLibraryDiff(persistedLibraryRef.current, next, session.user.id);
+      persistedLibraryRef.current = next;
+      if (sequence === writeSequenceRef.current) {
+        setStorageError("");
+        setToast("Changes saved to your account");
+      }
+    });
+    writeQueueRef.current = write.catch(() => undefined);
+    void write.catch((error: unknown) => {
+      if (sequence !== writeSequenceRef.current) return;
+      const message = error instanceof Error ? error.message : "Supabase could not save this change.";
+      setStorageError(`Could not save your changes: ${message}`);
+      setToast("Save failed; see the error message above");
+    });
+  };
+
+  const submitAuth = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!supabase) {
+      setAuthError("Supabase is not configured. Add the project URL and publishable key to .env.local.");
+      return;
+    }
+    setAuthSubmitting(true);
+    setAuthError("");
+    setAuthMessage("");
+    try {
+      if (authMode === "sign-up") {
+        const { data, error } = await supabase.auth.signUp({
+          email: authEmail.trim(),
+          password: authPassword,
+          options: { data: { display_name: authName.trim() }, emailRedirectTo: window.location.origin },
+        });
+        if (error) throw error;
+        if (!data.session) setAuthMessage("Account created. Check your email to confirm the address, then sign in.");
+      } else if (authMode === "sign-in") {
+        const { error } = await supabase.auth.signInWithPassword({ email: authEmail.trim(), password: authPassword });
+        if (error) throw error;
+      } else if (authMode === "reset") {
+        const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim(), { redirectTo: window.location.origin });
+        if (error) throw error;
+        setAuthMessage("If an account exists for that email, a password reset link has been sent.");
+      } else {
+        if (authPassword.length < 8) throw new Error("Use a password with at least 8 characters.");
+        const { error } = await supabase.auth.updateUser({ password: authPassword });
+        if (error) throw error;
+        setAuthMode("sign-in");
+        setAuthPassword("");
+        setAuthMessage("Password updated. Sign in with your new password.");
+        await supabase.auth.signOut();
+      }
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Authentication failed. Try again.");
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const signOut = async () => {
+    if (!supabase) return;
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      setStorageError(`Could not sign out: ${error.message}`);
+      return;
+    }
+    setSettingsOpen(false);
+    setToast("Signed out");
   };
 
   useEffect(() => {
@@ -302,7 +566,7 @@ export default function Home() {
       categories: resource.category && !current.categories.includes(resource.category) ? [...current.categories, resource.category] : current.categories,
     }));
     setModalType("");
-    setToast(previous ? "Resource updated" : "Resource saved in this browser");
+    setToast(previous ? "Saving resource changes…" : "Saving resource to your account…");
   };
 
   const openResource = (resource: Resource) => {
@@ -319,7 +583,7 @@ export default function Home() {
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > 1024 * 1024) {
-      setFormError("Attachments are limited to 1 MB to fit browser storage.");
+      setFormError("Attachments are limited to 1 MB.");
       event.target.value = "";
       return;
     }
@@ -350,8 +614,9 @@ export default function Home() {
       try {
         const imported = fromStorage(String(reader.result));
         if (!Array.isArray(imported.resources) || imported.resources.some((item) => !item.id || !item.title || !item.type)) throw new Error("Backup must contain resources with a name, type, and id.");
-        if (!window.confirm(`Replace this browser's ${library.resources.length} resources with ${imported.resources.length} resources from this backup?`)) return;
+        if (!window.confirm(`Replace your account's ${library.resources.length} resources with ${imported.resources.length} resources from this backup?`)) return;
         changeLibrary(() => imported);
+        setTheme(imported.theme);
         setToast("Backup imported");
         setSettingsOpen(false);
       } catch (error) {
@@ -493,12 +758,12 @@ export default function Home() {
   };
 
   const clearLibrary = () => {
-    const confirmation = window.prompt(`This permanently deletes all ${library.resources.length} resources, categories, tags, and collections saved in this browser. Type DELETE to confirm.`);
+    const confirmation = window.prompt(`This permanently deletes all ${library.resources.length} resources, categories, tags, and collections saved to your account. Type DELETE to confirm.`);
     if (confirmation !== "DELETE") return;
-    changeLibrary(() => emptyLibrary);
+    changeLibrary((current) => ({ ...emptyLibrary, theme: current.theme }));
     setDetailId("");
     setSettingsOpen(false);
-    setToast("Browser library cleared");
+    setToast("Account library cleared");
   };
 
   const copyText = async (value: string) => {
@@ -506,11 +771,40 @@ export default function Home() {
       await navigator.clipboard.writeText(value);
       setToast("Copied to clipboard");
     } catch {
-      setToast("Clipboard access is unavailable in this browser");
+      setToast("Clipboard access is unavailable");
     }
   };
 
   const pageTitle = selectedCategory || selectedTag || (selectedCollection ? library.collections.find((item) => item.id === selectedCollection)?.name : "") || activeNav;
+
+  if (authLoading) {
+    return <main className="auth-shell"><div className="auth-card"><div className="brand-mark"><FolderKanban size={20} /></div><h1>ResourceVault</h1><p>Connecting to your account…</p></div></main>;
+  }
+
+  if (!session || authMode === "update-password") {
+    const isSignUp = authMode === "sign-up";
+    const isReset = authMode === "reset";
+    const isUpdatePassword = authMode === "update-password";
+    return <main className="auth-shell">
+      <form className="auth-card" onSubmit={submitAuth}>
+        <div className="auth-brand"><div className="brand-mark"><FolderKanban size={20} /></div><span>ResourceVault</span></div>
+        <p className="eyebrow">{isUpdatePassword ? "Account recovery" : "Private personal library"}</p>
+        <h1>{isUpdatePassword ? "Choose a new password" : isReset ? "Reset your password" : isSignUp ? "Create your account" : "Welcome back"}</h1>
+        <p className="auth-subtitle">{isUpdatePassword ? "Set a new password for your account." : isReset ? "We’ll email you a secure password reset link." : isSignUp ? "Your library will sync securely across your devices." : "Sign in to open your private resource library."}</p>
+        {!supabase && <div className="form-error" role="alert">Supabase configuration is missing. Add your project URL and publishable key to <code>.env.local</code>, then restart the app.</div>}
+        {!isUpdatePassword && <label className="form-field"><span>Email</span><input type="email" autoComplete="email" required value={authEmail} onChange={(event) => setAuthEmail(event.target.value)} placeholder="you@example.com" /></label>}
+        {isSignUp && <label className="form-field"><span>Name <em>Optional</em></span><input autoComplete="name" value={authName} onChange={(event) => setAuthName(event.target.value)} placeholder="Your name" /></label>}
+        {!isReset && <label className="form-field"><span>{isUpdatePassword ? "New password" : "Password"}</span><input type="password" autoComplete={isSignUp ? "new-password" : isUpdatePassword ? "new-password" : "current-password"} minLength={8} required value={authPassword} onChange={(event) => setAuthPassword(event.target.value)} placeholder="At least 8 characters" /></label>}
+        {authError && <p className="form-error" role="alert">{authError}</p>}
+        {authMessage && <p className="auth-success" role="status">{authMessage}</p>}
+        <button className="add-button auth-submit" type="submit" disabled={!supabase || authSubmitting}>{authSubmitting ? "Please wait…" : isUpdatePassword ? "Update password" : isReset ? "Send reset link" : isSignUp ? "Create account" : "Sign in"}</button>
+        {!isUpdatePassword && !isReset && <button className="auth-link" type="button" onClick={() => { setAuthMode("reset"); setAuthError(""); setAuthMessage(""); }}>Forgot password?</button>}
+        {!isUpdatePassword && <div className="auth-switch">{isSignUp ? "Already have an account?" : "New to ResourceVault?"}<button type="button" onClick={() => { setAuthMode(isSignUp ? "sign-in" : "sign-up"); setAuthError(""); setAuthMessage(""); setAuthPassword(""); }}>{isSignUp ? "Sign in" : "Create account"}</button></div>}
+        {isReset && <button className="auth-link" type="button" onClick={() => { setAuthMode("sign-in"); setAuthError(""); setAuthMessage(""); }}>Back to sign in</button>}
+        <p className="auth-privacy">Your resources are private to your account. Supabase Row Level Security protects each user’s data.</p>
+      </form>
+    </main>;
+  }
 
   return (
     <div className={`app-shell ${collapsed ? "sidebar-collapsed" : ""}`}>
@@ -530,23 +824,23 @@ export default function Home() {
             <button className={`nav-item ${activeNav === "Archive" ? "active" : ""}`} onClick={() => navigate("Archive")}><Archive size={17} /><span>Archive</span></button>
           </div>
         </nav>
-        <div className="sidebar-footer"><button className={`nav-item ${settingsOpen ? "active" : ""}`} onClick={() => setSettingsOpen(true)}><Settings size={17} /><span>Settings & backup</span></button><button className="profile-row" onClick={() => setSettingsOpen(true)}><div className="avatar">R</div><div className="profile-copy"><strong>My library</strong><span>Saved on this device</span></div><MoreHorizontal size={17} /></button></div>
+        <div className="sidebar-footer"><button className={`nav-item ${settingsOpen ? "active" : ""}`} onClick={() => setSettingsOpen(true)}><Settings size={17} /><span>Settings & backup</span></button><button className="profile-row" onClick={() => setSettingsOpen(true)}><div className="avatar">{(session.user.user_metadata.display_name || session.user.email || "U").slice(0, 1).toUpperCase()}</div><div className="profile-copy"><strong>{session.user.user_metadata.display_name || "My account"}</strong><span>{session.user.email}</span></div><MoreHorizontal size={17} /></button></div>
       </aside>
 
       <main className="main-area">
         <header className="topbar"><div className="topbar-left"><button className="icon-button menu-button" aria-label="Open sidebar" onClick={() => setMobileOpen(true)}><Menu size={20} /></button><button className="icon-button collapse-button" aria-label="Collapse sidebar" onClick={() => setCollapsed((value) => !value)}>{collapsed ? <ChevronLeft size={18} className="flip" /> : <ChevronLeft size={18} />}</button><div className="search-box"><Search size={17} /><input id="global-search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search your resources..." /><kbd>Ctrl K</kbd>{search && <button className="clear-search" aria-label="Clear search" onClick={() => setSearch("")}><X size={14} /></button>}</div></div>
-          <div className="topbar-actions"><button className="icon-button" aria-label="Toggle theme" title="Toggle light/dark theme" onClick={() => setTheme((value) => value === "dark" ? "light" : "dark")}><Moon size={18} /></button><button className="add-button" onClick={() => openAdd()}><Plus size={17} /><span>Add Resource</span></button></div>
+          <div className="topbar-actions"><button className="icon-button" aria-label="Toggle theme" title="Toggle light/dark theme" onClick={() => { const next = theme === "dark" ? "light" : "dark"; setTheme(next); changeLibrary((current) => ({ ...current, theme: next })); }}><Moon size={18} /></button><button className="add-button" onClick={() => openAdd()}><Plus size={17} /><span>Add Resource</span></button></div>
         </header>
 
         <div className="content">
           {storageError && <div className="storage-warning" role="alert">{storageError}</div>}
           {!ready ? <div className="loading-state">Loading your saved library…</div> : <>
-            <div className="page-heading"><div><p className="eyebrow">Saved in this browser</p><h1>{pageTitle}</h1><p className="heading-subtitle">{activeNav === "Dashboard" ? "Your personal library, ready whenever you are." : `${filteredResources.length} saved ${filteredResources.length === 1 ? "resource" : "resources"}`}</p></div>
+            <div className="page-heading"><div><p className="eyebrow">Synced to your account</p><h1>{pageTitle}</h1><p className="heading-subtitle">{activeNav === "Dashboard" ? "Your personal library, ready whenever you are." : `${filteredResources.length} saved ${filteredResources.length === 1 ? "resource" : "resources"}`}</p></div>
               <div className="heading-actions"><select className="toolbar-select" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)} aria-label="Filter by status">{["Any status", "Saved", "To Explore", "In Progress", "Completed", "Reference"].map((status) => <option key={status}>{status}</option>)}</select><div className="view-toggle"><button className={view === "grid" ? "active" : ""} aria-label="Grid view" onClick={() => setView("grid")}><Grid2X2 size={16} /></button><button className={view === "list" ? "active" : ""} aria-label="List view" onClick={() => setView("list")}><List size={17} /></button></div></div>
             </div>
 
             {activeNav === "Dashboard" && <section className="stats-grid">
-              <div className="stat-card"><div className="stat-icon purple"><Folder size={20} /></div><div><span>Total resources</span><strong>{library.resources.filter((item) => !item.archived).length}</strong><small>Saved on this device</small></div></div>
+              <div className="stat-card"><div className="stat-icon purple"><Folder size={20} /></div><div><span>Total resources</span><strong>{library.resources.filter((item) => !item.archived).length}</strong><small>Saved to your account</small></div></div>
               <div className="stat-card"><div className="stat-icon blue"><FolderKanban size={20} /></div><div><span>Categories</span><strong>{library.categories.length}</strong><small>Your own organization</small></div></div>
               <div className="stat-card"><div className="stat-icon green"><FolderHeart size={20} /></div><div><span>Collections</span><strong>{library.collections.length}</strong><small>Mixed resource groups</small></div></div>
               <div className="stat-card"><div className="stat-icon amber"><Heart size={20} /></div><div><span>Favourites</span><strong>{library.resources.filter((item) => item.favorite && !item.archived).length}</strong><small>Easy to find again</small></div></div>
@@ -561,7 +855,7 @@ export default function Home() {
             {(activeNav === "Dashboard" || !["Categories", "Tags", "Collections"].includes(activeNav)) && <section className="resource-section">
               <div className="section-heading"><div><h2>{activeNav === "Dashboard" ? "Your resources" : selectedCategory || selectedTag || "Resources"}</h2><p>{filteredResources.length} {filteredResources.length === 1 ? "resource" : "resources"}</p></div><div className="section-actions"><button className="filter-toggle" onClick={() => setShowFilters((value) => !value)}><ArrowDownAZ size={15} /> Sort & filters</button>{activeNav === "Dashboard" && <button onClick={() => navigate("All Resources")}>View all <ArrowUpRight size={15} /></button>}</div></div>
               {showFilters && <div className="filter-row"><label>Category<select value={selectedCategory} onChange={(event) => setSelectedCategory(event.target.value)}><option value="">Any category</option>{library.categories.map((category) => <option key={category}>{category}</option>)}</select></label><label>Tag<select value={selectedTag} onChange={(event) => setSelectedTag(event.target.value)}><option value="">Any tag</option>{allTags.map((tag) => <option key={tag}>{tag}</option>)}</select></label><label>Sort by<select value={sortBy} onChange={(event) => setSortBy(event.target.value)}>{["Newest first", "Oldest first", "Alphabetical", "Recently updated"].map((sort) => <option key={sort}>{sort}</option>)}</select></label><button className="secondary-button" onClick={() => { setSelectedCategory(""); setSelectedTag(""); setStatusFilter("Any status"); setSortBy("Newest first"); }}>Clear filters</button></div>}
-              {filteredResources.length === 0 ? <div className="empty-state"><Search size={24} /><h3>{library.resources.length ? "No matching resources" : "Your library is empty"}</h3><p>{library.resources.length ? "Try clearing the search or adjusting filters." : "Save something useful to get started. Your resources are stored in this browser."}</p><button className="add-button" onClick={() => openAdd()}><Plus size={16} /> Add your first resource</button></div> :
+              {filteredResources.length === 0 ? <div className="empty-state"><Search size={24} /><h3>{library.resources.length ? "No matching resources" : "Your library is empty"}</h3><p>{library.resources.length ? "Try clearing the search or adjusting filters." : "Save something useful to get started. Your library syncs across signed-in devices."}</p><button className="add-button" onClick={() => openAdd()}><Plus size={16} /> Add your first resource</button></div> :
                 <div className={view === "grid" ? "resource-grid" : "resource-list"}>{filteredResources.map((resource) => {
                   const Icon = iconFor(resource.type);
                   return <article className="resource-card" key={resource.id} onClick={() => openResource(resource)} onKeyDown={(event) => { if (event.key === "Enter") openResource(resource); }} tabIndex={0} role="button" aria-label={`Open ${resource.title}`}>
@@ -607,10 +901,11 @@ export default function Home() {
       </div></div>}
 
       {settingsOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSettingsOpen(false); }}><div className="modal settings-modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
-        <div className="modal-header"><div><p className="eyebrow">This browser only</p><h2 id="settings-title">Settings & backup</h2></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={19} /></button></div>
-        <p className="settings-note">Your resources are saved in this browser on this device. Clearing site data or using another browser will not carry them over. Keep a backup to avoid losing your library.</p>
+        <div className="modal-header"><div><p className="eyebrow">Signed in as {session.user.email}</p><h2 id="settings-title">Account & backup</h2></div><button className="icon-button" aria-label="Close settings" onClick={() => setSettingsOpen(false)}><X size={19} /></button></div>
+        <p className="settings-note">Your resources, categories, collections, and preferences are stored in your Supabase account and sync when you sign in on another device. JSON backup is available as an extra copy.</p>
         <div className="settings-actions"><button className="secondary-button" onClick={downloadBackup}><Download size={16} />Export backup (.json)</button><label className="secondary-button upload-label"><Upload size={16} />Import backup<input type="file" accept="application/json,.json" onChange={importBackup} /></label></div>
-        <div className="danger-zone"><div><strong>Delete all local data</strong><p>Permanently removes every resource and collection from this browser.</p></div><button className="secondary-button danger-button" onClick={clearLibrary}><Trash2 size={15} />Clear library</button></div>
+        <div className="danger-zone"><div><strong>Delete all account resources</strong><p>Permanently removes every resource and collection belonging to this account.</p></div><button className="secondary-button danger-button" onClick={clearLibrary}><Trash2 size={15} />Clear library</button></div>
+        <div className="modal-footer"><button className="secondary-button" onClick={() => void signOut()}>Sign out</button></div>
       </div></div>}
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>
